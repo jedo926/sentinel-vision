@@ -5,6 +5,8 @@ from collections import deque
 from typing import Optional, Tuple, Deque
 import numpy as np
 from config import Config
+from logger import setup_logger
+from constants import DEFAULT_FPS
 
 
 class VideoBuffer:
@@ -38,8 +40,9 @@ class VideoStream:
 
     def __init__(self, source: str, buffer_seconds: int = 10):
         self.source = source
+        self.logger = setup_logger(f"video_stream_{source}")
         self.cap: Optional[cv2.VideoCapture] = None
-        self.fps = 30
+        self.fps = DEFAULT_FPS
         self.is_running = False
         self.thread: Optional[threading.Thread] = None
 
@@ -56,7 +59,7 @@ class VideoStream:
         try:
             self.cap = cv2.VideoCapture(self.source)
             if not self.cap.isOpened():
-                print(f"Error: Could not open video source: {self.source}")
+                self.logger.error(f"Could not open video source: {self.source}")
                 return False
 
             # Get actual FPS from video source
@@ -64,7 +67,7 @@ class VideoStream:
             if actual_fps > 0:
                 self.fps = int(actual_fps)
 
-            print(f"Video stream opened: {self.source} (FPS: {self.fps})")
+            self.logger.info(f"Video stream opened: {self.source} (FPS: {self.fps})")
 
             self.is_running = True
             self.thread = threading.Thread(target=self._capture_loop, daemon=True)
@@ -73,7 +76,7 @@ class VideoStream:
             return True
 
         except Exception as e:
-            print(f"Error starting video stream: {e}")
+            self.logger.error(f"Error starting video stream: {e}")
             return False
 
     def stop(self):
@@ -83,7 +86,7 @@ class VideoStream:
             self.thread.join(timeout=2.0)
         if self.cap:
             self.cap.release()
-        print("Video stream stopped")
+        self.logger.info("Video stream stopped")
 
     def _capture_loop(self):
         """Main capture loop running in separate thread"""
@@ -92,7 +95,7 @@ class VideoStream:
         while self.is_running and self.cap and self.cap.isOpened():
             ret, frame = self.cap.read()
             if not ret:
-                print("Warning: Failed to read frame, attempting to reconnect...")
+                self.logger.warning("Failed to read frame, attempting to reconnect...")
                 time.sleep(1.0)
                 continue
 
@@ -129,16 +132,18 @@ def create_video_stream() -> Optional[VideoStream]:
     """Factory function to create a video stream based on configuration"""
     source = None
 
+    logger = setup_logger("stream_factory")
+
     if Config.RTSP_URL:
         source = Config.RTSP_URL
-        print(f"Using RTSP stream: {source}")
+        logger.info(f"Using RTSP stream: {source}")
     elif Config.MP4_FILE:
         source = Config.MP4_FILE
-        print(f"Using MP4 file: {source}")
+        logger.info(f"Using MP4 file: {source}")
     else:
         # Fallback to webcam (camera index 0)
         source = 0
-        print(f"No video source configured, using default webcam (camera 0)")
+        logger.info(f"No video source configured, using default webcam (camera 0)")
 
     stream = VideoStream(source, Config.BUFFER_SECONDS)
     if stream.start():

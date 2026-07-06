@@ -7,16 +7,20 @@ from typing import List, Tuple, Optional, Dict
 import numpy as np
 from supabase import create_client, Client
 from config import Config
+from logger import setup_logger
+from constants import EVENT_STATUS_PENDING, DEFAULT_FPS
+from detector import draw_detection_boxes
 
 
 class ClipSaver:
     """Handles saving video clips from frame buffers"""
 
     def __init__(self, clips_dir: str = "clips"):
+        self.logger = setup_logger("clip_saver")
         self.clips_dir = clips_dir
         os.makedirs(clips_dir, exist_ok=True)
 
-    def save_clip(self, frames: List[Tuple[np.ndarray, float]], event_type: str, timestamp: float) -> str:
+    def save_clip(self, frames: List[Tuple[np.ndarray, float]], event_type: str, timestamp: float, detection_data: Optional[Dict] = None) -> str:
         """Save a list of frames as an MP4 clip"""
         # Generate filename with timestamp
         dt = datetime.fromtimestamp(timestamp)
@@ -24,7 +28,7 @@ class ClipSaver:
         filepath = os.path.join(self.clips_dir, filename)
 
         if not frames:
-            print(f"Warning: No frames to save for {filename}")
+            self.logger.warning(f"No frames to save for {filename}")
             return filename
 
         # Get frame dimensions from first frame
@@ -32,7 +36,7 @@ class ClipSaver:
 
         # Set up video writer
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        fps = 30  # Default FPS for output video
+        fps = DEFAULT_FPS
 
         # Calculate actual FPS from frame timestamps if possible
         if len(frames) > 1:
@@ -42,25 +46,44 @@ class ClipSaver:
 
         out = cv2.VideoWriter(filepath, fourcc, fps, (width, height))
 
-        try:
-            for frame, _ in frames:
-                out.write(frame)
+        # Check if VideoWriter was initialized successfully
+        if not out.isOpened():
+            self.logger.error(f"Failed to initialize VideoWriter for {filepath}")
+            return filename
 
-            print(f"Clip saved: {filepath} ({len(frames)} frames)")
+        try:
+            self.logger.info(f"Starting to write {len(frames)} frames to {filepath}")
+            frames_written = 0
+
+            for frame, _ in frames:
+                # Apply detection boxes if we have detection data
+                if detection_data:
+                    frame = draw_detection_boxes(frame, detection_data)
+                out.write(frame)
+                frames_written += 1
+
+            out.release()
+
+            # Verify file was created and has size
+            if os.path.exists(filepath):
+                file_size = os.path.getsize(filepath)
+                self.logger.info(f"Clip saved successfully: {filepath} ({frames_written} frames, {file_size} bytes)")
+            else:
+                self.logger.error(f"Clip file was not created: {filepath}")
+
             return filename
 
         except Exception as e:
-            print(f"Error saving clip {filepath}: {e}")
-            return filename
-
-        finally:
+            self.logger.error(f"Error saving clip {filepath}: {e}")
             out.release()
+            return filename
 
 
 class SupabaseNotifier:
     """Handles sending events to Supabase"""
 
     def __init__(self):
+        self.logger = setup_logger("supabase_notifier")
         self.supabase: Optional[Client] = None
         self._initialize_client()
 
@@ -68,21 +91,21 @@ class SupabaseNotifier:
         """Initialize Supabase client"""
         try:
             if not Config.SUPABASE_URL or not Config.SUPABASE_API_KEY:
-                print("Warning: Supabase credentials not configured")
+                self.logger.warning("Supabase credentials not configured")
                 return
 
             self.supabase = create_client(Config.SUPABASE_URL, Config.SUPABASE_API_KEY)
-            print("Supabase client initialized successfully")
+            self.logger.info("Supabase client initialized successfully")
 
         except Exception as e:
-            print(f"Error initializing Supabase client: {e}")
+            self.logger.error(f"Error initializing Supabase client: {e}")
             self.supabase = None
 
     def send_event(self, event_type: str, timestamp: float, clip_filename: str,
                    detection_data: Optional[Dict] = None) -> bool:
         """Send an event to the Supabase events table"""
         if not self.supabase:
-            print("Warning: Supabase client not available, skipping event notification")
+            self.logger.warning("Supabase client not available, skipping event notification")
             return False
 
         try:
@@ -94,7 +117,7 @@ class SupabaseNotifier:
                 "event_type": event_type,
                 "timestamp": datetime.fromtimestamp(timestamp).isoformat(),
                 "clip_url": clip_url,
-                "status": "pending",
+                "status": EVENT_STATUS_PENDING,
                 "notes": ""
             }
 
@@ -120,14 +143,14 @@ class SupabaseNotifier:
             result = self.supabase.table("events").insert(event_data).execute()
 
             if result.data:
-                print(f"Event sent to Supabase: {event_type} at {event_data['timestamp']}")
+                self.logger.info(f"Event sent to Supabase: {event_type} at {event_data['timestamp']}")
                 return True
             else:
-                print(f"Failed to send event to Supabase: {result}")
+                self.logger.error(f"Failed to send event to Supabase: {result}")
                 return False
 
         except Exception as e:
-            print(f"Error sending event to Supabase: {e}")
+            self.logger.error(f"Error sending event to Supabase: {e}")
             return False
 
 
@@ -135,6 +158,7 @@ class EventNotifier:
     """Coordinates clip saving and event notifications"""
 
     def __init__(self):
+        self.logger = setup_logger("event_notifier")
         self.clip_saver = ClipSaver(Config.CLIPS_DIR)
         self.supabase_notifier = SupabaseNotifier()
         self.processing_queue: List[Dict] = []
@@ -147,14 +171,14 @@ class EventNotifier:
         self.is_running = True
         self.processing_thread = threading.Thread(target=self._process_queue, daemon=True)
         self.processing_thread.start()
-        print("Event notifier started")
+        self.logger.info("Event notifier started")
 
     def stop(self):
         """Stop the background processing thread"""
         self.is_running = False
         if self.processing_thread:
             self.processing_thread.join(timeout=5.0)
-        print("Event notifier stopped")
+        self.logger.info("Event notifier stopped")
 
     def notify_event(self, event_type: str, timestamp: float, frames: List[Tuple[np.ndarray, float]],
                      detection_data: Optional[Dict] = None):
@@ -169,7 +193,7 @@ class EventNotifier:
         with self.queue_lock:
             self.processing_queue.append(event_item)
 
-        print(f"Event queued for processing: {event_type} at {datetime.fromtimestamp(timestamp)}")
+        self.logger.info(f"Event queued for processing: {event_type} at {datetime.fromtimestamp(timestamp)}")
 
     def _process_queue(self):
         """Background thread to process events"""
@@ -188,7 +212,7 @@ class EventNotifier:
                 time.sleep(0.1)
 
             except Exception as e:
-                print(f"Error in event processing queue: {e}")
+                self.logger.error(f"Error in event processing queue: {e}")
                 time.sleep(1.0)
 
     def _process_event(self, event_item: Dict):
@@ -199,10 +223,10 @@ class EventNotifier:
             frames = event_item['frames']
             detection_data = event_item.get('detection_data')
 
-            print(f"Processing event: {event_type} at {datetime.fromtimestamp(timestamp)}")
+            self.logger.info(f"Processing event: {event_type} at {datetime.fromtimestamp(timestamp)}")
 
-            # Save clip
-            clip_filename = self.clip_saver.save_clip(frames, event_type, timestamp)
+            # Save clip with detection boxes
+            clip_filename = self.clip_saver.save_clip(frames, event_type, timestamp, detection_data)
 
             # Send to Supabase
             success = self.supabase_notifier.send_event(
@@ -210,12 +234,12 @@ class EventNotifier:
             )
 
             if success:
-                print(f"Event processed successfully: {clip_filename}")
+                self.logger.info(f"Event processed successfully: {clip_filename}")
             else:
-                print(f"Failed to send event to Supabase for: {clip_filename}")
+                self.logger.warning(f"Failed to send event to Supabase for: {clip_filename}")
 
         except Exception as e:
-            print(f"Error processing event: {e}")
+            self.logger.error(f"Error processing event: {e}")
 
     def get_queue_size(self) -> int:
         """Get the current size of the processing queue"""

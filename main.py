@@ -10,17 +10,21 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 from config import Config
 from stream import create_video_stream, VideoStream
 from detector import BehaviorDetector
 from notifier import EventNotifier
+from logger import setup_logger
+from constants import DEFAULT_COOLDOWN_PERIOD, PROCESSING_SLEEP_INTERVAL
 
 
 class CCTVMonitor:
     """Main CCTV monitoring system"""
 
     def __init__(self):
+        self.logger = setup_logger("cctv_monitor")
         self.video_stream: Optional[VideoStream] = None
         self.behavior_detector = BehaviorDetector()
         self.event_notifier = EventNotifier()
@@ -29,21 +33,21 @@ class CCTVMonitor:
 
         # Event detection state
         self.last_event_time = 0.0
-        self.cooldown_period = 30.0  # 30 seconds cooldown between similar events
+        self.cooldown_period = DEFAULT_COOLDOWN_PERIOD
 
     def start(self):
         """Start the monitoring system"""
-        print("Starting CCTV monitoring system...")
+        self.logger.info("Starting CCTV monitoring system...")
 
         # Validate configuration
         if not Config.validate():
-            print("Configuration validation failed. Please check your environment variables.")
+            self.logger.error("Configuration validation failed. Please check your environment variables.")
             return False
 
         # Start video stream
         self.video_stream = create_video_stream()
         if not self.video_stream:
-            print("Failed to start video stream")
+            self.logger.error("Failed to start video stream")
             return False
 
         # Start event notifier
@@ -54,12 +58,12 @@ class CCTVMonitor:
         self.monitoring_thread = threading.Thread(target=self._monitoring_loop, daemon=True)
         self.monitoring_thread.start()
 
-        print("CCTV monitoring system started successfully")
+        self.logger.info("CCTV monitoring system started successfully")
         return True
 
     def stop(self):
         """Stop the monitoring system"""
-        print("Stopping CCTV monitoring system...")
+        self.logger.info("Stopping CCTV monitoring system...")
 
         self.is_running = False
 
@@ -71,16 +75,16 @@ class CCTVMonitor:
 
         self.event_notifier.stop()
 
-        print("CCTV monitoring system stopped")
+        self.logger.info("CCTV monitoring system stopped")
 
     def _monitoring_loop(self):
         """Main monitoring loop"""
-        print("Starting monitoring loop...")
+        self.logger.info("Starting monitoring loop...")
 
         while self.is_running:
             try:
                 if not self.video_stream or not self.video_stream.is_alive():
-                    print("Video stream is not alive, attempting to restart...")
+                    self.logger.warning("Video stream is not alive, attempting to restart...")
                     time.sleep(5.0)
                     continue
 
@@ -98,10 +102,10 @@ class CCTVMonitor:
                     self._handle_event(detection_results, timestamp)
 
                 # Control loop frequency
-                time.sleep(0.1)  # 10 FPS processing
+                time.sleep(PROCESSING_SLEEP_INTERVAL)
 
             except Exception as e:
-                print(f"Error in monitoring loop: {e}")
+                self.logger.error(f"Error in monitoring loop: {e}")
                 time.sleep(1.0)
 
     def _handle_event(self, detection_results: dict, timestamp: float):
@@ -113,7 +117,7 @@ class CCTVMonitor:
         if current_time - self.last_event_time < self.cooldown_period:
             return
 
-        print(f"Event detected: {event_type} at {timestamp}")
+        self.logger.info(f"Event detected: {event_type} at {timestamp}")
 
         # Get buffer frames for clip
         buffer_frames = self.video_stream.get_buffer_clip()
@@ -129,7 +133,7 @@ class CCTVMonitor:
 
             self.last_event_time = current_time
         else:
-            print("Warning: No buffer frames available for event")
+            self.logger.warning("No buffer frames available for event")
 
     def get_status(self) -> dict:
         """Get system status"""
@@ -148,17 +152,19 @@ monitor = CCTVMonitor()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Handle application startup and shutdown"""
+    logger = setup_logger("fastapi")
+
     # Startup
-    print("Starting CCTV Monitor...")
+    logger.info("Starting CCTV Monitor...")
     success = monitor.start()
     if not success:
-        print("Failed to start monitor, exiting...")
+        logger.error("Failed to start monitor, exiting...")
         sys.exit(1)
 
     yield
 
     # Shutdown
-    print("Shutting down CCTV Monitor...")
+    logger.info("Shutting down CCTV Monitor...")
     monitor.stop()
 
 
@@ -168,6 +174,15 @@ app = FastAPI(
     description="CCTV monitoring system with behavior detection and clip serving",
     version="1.0.0",
     lifespan=lifespan
+)
+
+# Add CORS middleware to allow dashboard access
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # In production, specify your dashboard domain
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # Serve clips directory as static files
@@ -201,27 +216,30 @@ async def health_check():
 
 def signal_handler(signum, frame):
     """Handle shutdown signals"""
-    print(f"\nReceived signal {signum}, shutting down gracefully...")
+    logger = setup_logger("signal_handler")
+    logger.info(f"Received signal {signum}, shutting down gracefully...")
     monitor.stop()
     sys.exit(0)
 
 
 def main():
     """Main entry point"""
+    logger = setup_logger("main")
+
     # Set up signal handlers
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    print("=" * 50)
-    print("CCTV Behavior Detection System")
-    print("=" * 50)
-    print(f"Configuration:")
-    print(f"  Video Source: {Config.RTSP_URL or Config.MP4_FILE}")
-    print(f"  Buffer Duration: {Config.BUFFER_SECONDS} seconds")
-    print(f"  Sleep Threshold: {Config.SLEEP_THRESHOLD_SECONDS} seconds")
-    print(f"  Server: http://{Config.HOST}:{Config.PORT}")
-    print(f"  Clips Directory: {Config.CLIPS_DIR}")
-    print("=" * 50)
+    logger.info("=" * 50)
+    logger.info("CCTV Behavior Detection System")
+    logger.info("=" * 50)
+    logger.info(f"Configuration:")
+    logger.info(f"  Video Source: {Config.RTSP_URL or Config.MP4_FILE}")
+    logger.info(f"  Buffer Duration: {Config.BUFFER_SECONDS} seconds")
+    logger.info(f"  Sleep Threshold: {Config.SLEEP_THRESHOLD_SECONDS} seconds")
+    logger.info(f"  Server: http://{Config.HOST}:{Config.PORT}")
+    logger.info(f"  Clips Directory: {Config.CLIPS_DIR}")
+    logger.info("=" * 50)
 
     # Start FastAPI server
     try:
@@ -232,9 +250,9 @@ def main():
             log_level="info"
         )
     except KeyboardInterrupt:
-        print("\nShutdown requested by user")
+        logger.info("Shutdown requested by user")
     except Exception as e:
-        print(f"Error starting server: {e}")
+        logger.error(f"Error starting server: {e}")
     finally:
         monitor.stop()
 

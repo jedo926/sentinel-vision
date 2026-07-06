@@ -174,3 +174,4 @@ cctv detector/
 - Use Row Level Security policies in Supabase
 - Consider HTTPS for production deployments
 - Implement authentication for clip access if needed
+to start use (bash "/Users/jedo/Desktop/projects/cctv detector/start_all.sh")

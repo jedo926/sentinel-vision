@@ -1,185 +1,355 @@
+"""
+Rebuilt CCTV Detection System
+- Simple, reliable phone detection with YOLO
+- Mediapipe FaceMesh for accurate sleep detection
+- Minimal false positives
+"""
+
 import cv2
 import time
 import numpy as np
 from ultralytics import YOLO
-from typing import Optional, Tuple, List, Dict
+from typing import List, Dict
 from config import Config
+from logger import setup_logger
+from constants import COCO_PHONE_CLASS_ID
+
+# Try to import mediapipe, fall back to OpenCV if not available
+try:
+    import mediapipe as mp
+    MEDIAPIPE_AVAILABLE = True
+except ImportError:
+    MEDIAPIPE_AVAILABLE = False
+    print("Mediapipe not available, using OpenCV fallback")
 
 
-class PhoneDetector:
-    """YOLOv8-based phone detection"""
+def draw_detection_boxes(frame: np.ndarray, detection_results: Dict) -> np.ndarray:
+    """Draw bounding boxes on frame for detections"""
+    frame_with_boxes = frame.copy()
 
-    def __init__(self, model_path: str = "yolov8n.pt", confidence: float = 0.5):
+    # Draw phone detection boxes (green)
+    phone_detections = detection_results.get('phone_detections', [])
+    for detection in phone_detections:
+        bbox = detection['bbox']
+        confidence = detection['confidence']
+        x1, y1, x2, y2 = bbox
+
+        # Draw green rectangle for phone
+        cv2.rectangle(frame_with_boxes, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+        # Add label
+        label = f"Phone {confidence:.2f}"
+        cv2.putText(frame_with_boxes, label, (x1, y1 - 10),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+
+    # Draw sleep detection
+    sleep_status = detection_results.get('sleep_status', {})
+    if sleep_status.get('sleep_detected', False):
+        # Add sleep detected label
+        cv2.putText(frame_with_boxes, "SLEEP DETECTED", (10, 30),
+                   cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+
+        # Draw red border around entire frame
+        height, width = frame_with_boxes.shape[:2]
+        cv2.rectangle(frame_with_boxes, (5, 5), (width-5, height-5), (0, 0, 255), 3)
+
+    return frame_with_boxes
+
+
+class SimplePhoneDetector:
+    """Flexible phone detection for real-world usage (angles, partial visibility)"""
+
+    def __init__(self, model_path: str = "yolov8m.pt", confidence: float = 0.4):
+        self.logger = setup_logger("phone_detector")
         self.model = YOLO(model_path)
         self.confidence = confidence
+        self.phone_class_id = COCO_PHONE_CLASS_ID
 
-        # COCO class ID for cell phone is 67
-        self.phone_class_id = 67
+        # More lenient temporal filtering for real-world usage
+        self.detection_history = []
+        self.history_size = 5  # Look at more frames
+        self.min_detections = 2  # Only need 2 out of 5 frames (40%)
+        self.last_trigger_time = 0
+        self.cooldown_seconds = 2  # Shorter cooldown
+
+        self.logger.info(f"Flexible phone detector initialized (conf: {confidence}, requires {self.min_detections}/{self.history_size} frames)")
 
     def detect(self, frame: np.ndarray) -> List[Dict]:
-        """Detect phones in the frame"""
+        """Flexible phone detection for angles and partial visibility"""
+        current_time = time.time()
         results = self.model(frame, verbose=False)
         detections = []
 
+        # Get ALL potential phone detections (lower threshold)
         for result in results:
             boxes = result.boxes
             if boxes is not None:
                 for box in boxes:
-                    # Check if detection is a phone and meets confidence threshold
-                    if (int(box.cls) == self.phone_class_id and
-                        float(box.conf) >= self.confidence):
+                    class_id = int(box.cls)
+                    confidence = float(box.conf)
 
+                    if class_id == self.phone_class_id and confidence >= self.confidence:
                         x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                        confidence = float(box.conf)
 
-                        detections.append({
-                            'bbox': [int(x1), int(y1), int(x2), int(y2)],
-                            'confidence': confidence,
-                            'class': 'phone'
-                        })
+                        # Very lenient size filter for partial visibility
+                        width = x2 - x1
+                        height = y2 - y1
+                        area = width * height
 
-        return detections
+                        if area > 50:  # Much smaller minimum for angled/partial phones
+                            detections.append({
+                                'bbox': [int(x1), int(y1), int(x2), int(y2)],
+                                'confidence': confidence,
+                                'class': 'phone',
+                                'area': area
+                            })
+
+        # Debug logging for detection analysis
+        if len(detections) > 0:
+            confidences = [d['confidence'] for d in detections]
+            areas = [d['area'] for d in detections]
+            self.logger.debug(f"Phone candidates: {len(detections)}, conf: {min(confidences):.2f}-{max(confidences):.2f}, areas: {min(areas)}-{max(areas)}")
+
+        # Flexible temporal filter - only need 2 out of 5 frames
+        has_phone = len(detections) > 0
+        self.detection_history.append(has_phone)
+
+        if len(self.detection_history) > self.history_size:
+            self.detection_history.pop(0)
+
+        # More lenient requirement: 2 out of 5 frames
+        if len(self.detection_history) >= self.min_detections:
+            recent_detections = sum(self.detection_history[-self.history_size:])
+
+            if recent_detections >= self.min_detections:
+                if current_time - self.last_trigger_time >= self.cooldown_seconds:
+                    self.last_trigger_time = current_time
+                    self.logger.info(f"PHONE DETECTED: {len(detections)} phones ({recent_detections}/{len(self.detection_history)} recent frames)")
+                    return detections
+
+        return []
 
 
-class SleepDetector:
-    """Motion-based sleep detection - more reliable than face/eye detection"""
+class MediapipeSleepDetector:
+    """Mediapipe FaceMesh-based sleep detection"""
 
-    def __init__(self, sleep_threshold_seconds: int = 5):
-        self.sleep_threshold_seconds = Config.SLEEP_THRESHOLD_SECONDS
-        self.sleep_start_time: Optional[float] = None
-        self.is_sleeping = False
+    def __init__(self):
+        self.logger = setup_logger("sleep_detector")
 
-        # Motion detection for sleep analysis
+        if not MEDIAPIPE_AVAILABLE:
+            raise ImportError("Mediapipe is required for sleep detection")
+
+        self.mp_face_mesh = mp.solutions.face_mesh
+        self.face_mesh = self.mp_face_mesh.FaceMesh(
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5
+        )
+
+        # Eye landmarks for EAR calculation
+        self.LEFT_EYE = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
+        self.RIGHT_EYE = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
+
+        # Sleep detection state
+        self.sleep_start_time = None
+        self.sleep_threshold = 3.0  # 3 seconds of eyes closed
+        self.ear_threshold = 0.21   # Eye aspect ratio threshold
+
+        self.logger.info("Mediapipe sleep detector initialized")
+
+    def calculate_ear(self, landmarks, eye_indices):
+        """Calculate Eye Aspect Ratio"""
+        # Get eye landmark coordinates
+        eye_points = []
+        for idx in eye_indices:
+            x = landmarks[idx].x
+            y = landmarks[idx].y
+            eye_points.append([x, y])
+
+        eye_points = np.array(eye_points)
+
+        # Calculate EAR using simplified method
+        # Vertical distances
+        v1 = np.linalg.norm(eye_points[1] - eye_points[5])
+        v2 = np.linalg.norm(eye_points[2] - eye_points[4])
+
+        # Horizontal distance
+        h = np.linalg.norm(eye_points[0] - eye_points[3])
+
+        # EAR calculation
+        if h > 0:
+            ear = (v1 + v2) / (2.0 * h)
+        else:
+            ear = 0.0
+
+        return ear
+
+    def detect(self, frame: np.ndarray) -> Dict:
+        """Detect sleep using Mediapipe FaceMesh"""
+        current_time = time.time()
+        sleep_detected = False
+        eyes_closed = False
+        avg_ear = 0.3
+
+        # Convert BGR to RGB
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = self.face_mesh.process(rgb_frame)
+
+        if results.multi_face_landmarks:
+            face_landmarks = results.multi_face_landmarks[0]
+
+            # Calculate EAR for both eyes
+            left_ear = self.calculate_ear(face_landmarks.landmark, self.LEFT_EYE)
+            right_ear = self.calculate_ear(face_landmarks.landmark, self.RIGHT_EYE)
+            avg_ear = (left_ear + right_ear) / 2.0
+
+            # Check if eyes are closed
+            eyes_closed = avg_ear < self.ear_threshold
+
+            if eyes_closed:
+                if self.sleep_start_time is None:
+                    self.sleep_start_time = current_time
+                    self.logger.info(f"Eyes closed detected, starting sleep timer (EAR: {avg_ear:.3f})")
+                else:
+                    elapsed = current_time - self.sleep_start_time
+                    if elapsed >= self.sleep_threshold:
+                        sleep_detected = True
+                        self.logger.info(f"SLEEP DETECTED! Duration: {elapsed:.1f}s, EAR: {avg_ear:.3f}")
+            else:
+                # Eyes are open, reset timer
+                if self.sleep_start_time is not None:
+                    self.logger.info(f"Eyes opened, resetting sleep timer (EAR: {avg_ear:.3f})")
+                self.sleep_start_time = None
+        else:
+            # No face detected, reset timer
+            if self.sleep_start_time is not None:
+                self.logger.info("No face detected, resetting sleep timer")
+            self.sleep_start_time = None
+
+        return {
+            'sleep_detected': sleep_detected,
+            'eyes_closed': eyes_closed,
+            'ear': avg_ear,
+            'face_detected': results.multi_face_landmarks is not None,
+            'sleep_duration': (current_time - self.sleep_start_time) if self.sleep_start_time else 0
+        }
+
+
+class FallbackSleepDetector:
+    """Stable motion-based sleep detector with temporal smoothing"""
+
+    def __init__(self):
+        self.logger = setup_logger("fallback_sleep_detector")
+        self.logger.info("Using stable motion-based sleep detector")
+
+        # Motion-based sleep detection with high sensitivity for real sleep
         self.previous_frame = None
-        self.motion_threshold = Config.MOTION_THRESHOLD
-        self.low_motion_start_time: Optional[float] = None
-        
-        # Optional: Keep face detection as secondary indicator
-        self.use_face_detection = Config.USE_FACE_DETECTION
-        self.face_cascade = None
-        self.eye_cascade = None
-        
-        if self.use_face_detection:
-            try:
-                self.face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-                self.eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
-                print("Face detection enabled for sleep detection")
-            except Exception as e:
-                print(f"Face detection disabled: {e}")
-                self.use_face_detection = False
+        self.sleep_start_time = None
+        self.sleep_threshold = 3.0  # 3 seconds - very fast detection
+        self.motion_threshold = 50   # Much lower threshold - catches subtle breathing/micro-movements
 
-    def _detect_motion(self, frame: np.ndarray) -> float:
-        """Detect motion in the frame using frame differencing"""
+        # Very lenient temporal smoothing for natural sleep patterns
+        self.motion_history = []
+        self.history_size = 6   # Track last 6 frames (shorter window)
+        self.low_motion_required = 4  # Need 4/6 frames with low motion (66.7%)
+
+    def detect(self, frame: np.ndarray) -> Dict:
+        """Simple motion-based sleep detection"""
+        current_time = time.time()
+        sleep_detected = False
+        motion_amount = 0
+
+        # Convert to grayscale and blur
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         gray = cv2.GaussianBlur(gray, (21, 21), 0)
 
         if self.previous_frame is None:
             self.previous_frame = gray
-            return 0.0
+            return {
+                'sleep_detected': False,
+                'eyes_closed': False,
+                'ear': 0.3,
+                'face_detected': False,
+                'sleep_duration': 0
+            }
 
         # Calculate frame difference
         frame_delta = cv2.absdiff(self.previous_frame, gray)
         thresh = cv2.threshold(frame_delta, 25, 255, cv2.THRESH_BINARY)[1]
+        thresh = cv2.dilate(thresh, None, iterations=2)
 
-        # Calculate motion amount
-        motion_pixels = cv2.countNonZero(thresh)
+        # Count motion pixels
+        motion_amount = cv2.countNonZero(thresh)
 
         # Update previous frame
         self.previous_frame = gray
 
-        return motion_pixels
+        # Add motion to history for temporal smoothing
+        is_low_motion = motion_amount < self.motion_threshold
+        self.motion_history.append(is_low_motion)
 
-    def detect(self, frame: np.ndarray) -> Dict:
-        """Detect sleep indicators using motion-based approach"""
-        current_time = time.time()
-        sleep_detected = False
+        # Keep history manageable
+        if len(self.motion_history) > self.history_size:
+            self.motion_history.pop(0)
 
-        # Primary: Motion detection
-        motion_amount = self._detect_motion(frame)
-        low_motion = motion_amount < self.motion_threshold
+        # Only trigger sleep detection if we have sustained low motion
+        if len(self.motion_history) >= self.low_motion_required:
+            recent_low_motion = sum(self.motion_history[-self.low_motion_required:])
 
-        # Secondary: Face detection (if enabled)
-        eyes_closed = False
-        head_down = False
-        avg_ear = 0.3
-        face_detected = False
-
-        if self.use_face_detection and self.face_cascade is not None:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = self.face_cascade.detectMultiScale(gray, 1.1, 4, minSize=(50, 50))
-            
-            if len(faces) > 0:
-                face_detected = True
-                face = max(faces, key=lambda x: x[2] * x[3])
-                x, y, w, h = face
-                
-                # Eye detection
-                face_gray = gray[y:y+h, x:x+w]
-                eyes = []
-                if self.eye_cascade is not None:
-                    eyes = self.eye_cascade.detectMultiScale(face_gray, 1.1, 3, minSize=(10, 10))
-                
-                eyes_closed = len(eyes) < 2
-                
-                # Head position
-                face_center_y = y + h/2
-                frame_height = frame.shape[0]
-                head_down = face_center_y > frame_height * Config.HEAD_DOWN_FRACTION
-                
-                avg_ear = 0.1 if eyes_closed else 0.3
-
-        # Sleep detection logic (Hybrid):
-        # - Base requirement: sustained low motion
-        # - If face detected: allow shorter duration when eyes closed or head down
-        # - If no face detected: require longer duration (faceless cushion)
-        if low_motion:
-            if self.sleep_start_time is None:
-                self.sleep_start_time = current_time
-                face_info = f", face={face_detected}, eyes_closed={eyes_closed}, head_down={head_down}" if self.use_face_detection else ""
-                print(f"Low motion detected: {motion_amount:.0f} pixels{face_info}")
+            # Need consistent low motion (4 out of 6 frames - very lenient)
+            if recent_low_motion >= self.low_motion_required:
+                if self.sleep_start_time is None:
+                    self.sleep_start_time = current_time
+                    self.logger.info(f"Sleep detection started: {motion_amount} pixels ({recent_low_motion}/{self.low_motion_required} frames still, threshold: {self.motion_threshold})")
+                else:
+                    elapsed = current_time - self.sleep_start_time
+                    self.logger.info(f"Sleep timer: {elapsed:.1f}s/{self.sleep_threshold:.1f}s (motion: {motion_amount} < {self.motion_threshold})")
+                    if elapsed >= self.sleep_threshold:
+                        sleep_detected = True
+                        self.logger.info(f"SLEEP DETECTED! Still for {elapsed:.1f}s (motion: {motion_amount}, {recent_low_motion}/{self.low_motion_required} frames)")
             else:
-                elapsed = current_time - self.sleep_start_time
-                required = self.sleep_threshold_seconds
-                if self.use_face_detection:
-                    if face_detected and (eyes_closed or head_down):
-                        required = max(2, self.sleep_threshold_seconds - 2)  # faster confirm with strong cues
-                    elif not face_detected:
-                        required = self.sleep_threshold_seconds + Config.SLEEP_FACELESS_EXTRA_SECONDS
-
-                if elapsed >= required:
-                    sleep_detected = True
-                    self.is_sleeping = True
-                    print(f"SLEEP DETECTED! Duration: {elapsed:.1f}s (required {required:.1f}s), motion: {motion_amount:.0f}")
+                # Not enough sustained low motion - reset
+                if self.sleep_start_time is not None:
+                    self.logger.info(f"Sleep reset: motion detected ({recent_low_motion}/{self.low_motion_required} low motion frames, current: {motion_amount})")
+                self.sleep_start_time = None
         else:
-            if self.sleep_start_time is not None:
-                print(f"Motion resumed after {current_time - self.sleep_start_time:.1f}s")
-            self.sleep_start_time = None
-            self.is_sleeping = False
+            # Building history - no action yet
+            if len(self.motion_history) % 5 == 0:  # Log every 5 frames
+                self.logger.debug(f"Building motion history: {len(self.motion_history)}/{self.low_motion_required} frames")
 
         return {
             'sleep_detected': sleep_detected,
-            'eyes_closed': eyes_closed,
-            'head_down': head_down,
-            'ear': avg_ear,
-            'head_pose': {'pitch': -15 if head_down else 0, 'yaw': 0, 'roll': 0},
-            'sleep_duration': (current_time - self.sleep_start_time) if self.sleep_start_time else 0,
-            'motion_amount': motion_amount,
-            'low_motion': low_motion,
-            'face_detected': face_detected
+            'eyes_closed': motion_amount < self.motion_threshold,  # Approximate
+            'ear': 0.3,
+            'face_detected': True,  # Assume face is present for simplicity
+            'sleep_duration': (current_time - self.sleep_start_time) if self.sleep_start_time else 0
         }
 
 
 class BehaviorDetector:
-    """Combined detector for unwanted behaviors"""
+    """Main behavior detection coordinator"""
 
     def __init__(self):
-        self.phone_detector = PhoneDetector(
+        self.logger = setup_logger("behavior_detector")
+
+        # Initialize phone detector
+        self.phone_detector = SimplePhoneDetector(
             model_path=Config.YOLO_MODEL,
             confidence=Config.CONFIDENCE_THRESHOLD
         )
-        self.sleep_detector = SleepDetector(
-            sleep_threshold_seconds=Config.SLEEP_THRESHOLD_SECONDS
-        )
+
+        # Initialize sleep detector (Mediapipe or fallback)
+        if MEDIAPIPE_AVAILABLE:
+            try:
+                self.sleep_detector = MediapipeSleepDetector()
+            except Exception as e:
+                self.logger.warning(f"Failed to initialize Mediapipe detector: {e}")
+                self.sleep_detector = FallbackSleepDetector()
+        else:
+            self.sleep_detector = FallbackSleepDetector()
+
+        self.logger.info("Behavior detector initialized")
 
     def detect(self, frame: np.ndarray) -> Dict:
         """Run all detections on the frame"""
@@ -189,22 +359,19 @@ class BehaviorDetector:
                 'sleep_status': {
                     'sleep_detected': False,
                     'eyes_closed': False,
-                    'head_down': False,
                     'ear': 0.0,
-                    'head_pose': {'pitch': 0, 'yaw': 0, 'roll': 0},
+                    'face_detected': False,
                     'sleep_duration': 0
                 },
                 'event_detected': False,
                 'event_type': None
             }
 
-        # Run phone detection
+        # Run detections
         phone_detections = self.phone_detector.detect(frame)
-
-        # Run sleep detection
         sleep_status = self.sleep_detector.detect(frame)
 
-        # Determine if any event was detected
+        # Determine event
         event_detected = len(phone_detections) > 0 or sleep_status['sleep_detected']
         event_type = None
 
